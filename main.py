@@ -7,11 +7,12 @@ import time
 
 from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message
+import zipfile
 from telethon import TelegramClient
 from telethon.errors import (
     FloodWaitError,
@@ -19,6 +20,7 @@ from telethon.errors import (
     PhoneCodeExpiredError,
     PhoneCodeInvalidError,
     SessionPasswordNeededError,
+    UserNotParticipantError,
 )
 
 load_dotenv()
@@ -59,6 +61,7 @@ TEXT_ICONS = {
 DEFAULT_EMOJI = {
     "run": "▶️", "stop": "⏹", "status": "📊", "list": "📋", "acc_add": "👤",
     "add": "➕", "interval": "⏱", "delete": "🗑", "cancel": "❌", "menu": "🏠",
+    "check": "🔎",
 }
 
 # رنگ دکمه: success = سبز، danger = قرمز، primary = آبی
@@ -117,7 +120,7 @@ def main_menu():
         [btn("run", "شروع تبلیغ", "run"), btn("stop", "توقف", "stop")],
         [btn("status", "وضعیت", "status"), btn("list", "تبلیغ‌ها", "list")],
         [btn("acc_add", "افزودن اکانت", "acc_add"), btn("add", "افزودن تبلیغ", "add")],
-        [btn("interval", "تغییر فاصله", "interval")],
+        [btn("interval", "تغییر فاصله", "interval"), btn("check", "بررسی عضویت", "check")],
     ])
 
 
@@ -144,8 +147,17 @@ async def get_client(name):
     return clients[name]
 
 
+async def notify_admins(text):
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, text)
+        except Exception as ex:
+            print("notify failed:", ex)
+
+
 async def campaign_loop():
     global running
+    await notify_admins(f"▶️ تبلیغ شروع شد ({len(cfg['campaigns'])} مورد)")
     while running:
         for camp in list(cfg["campaigns"]):
             if not running:
@@ -159,14 +171,41 @@ async def campaign_loop():
                 print("sent:", camp["group"])
             except FloodWaitError as e:
                 print("flood wait", e.seconds)
+                await notify_admins(f"⏳ محدودیت تلگرام | اکانت: {camp['account']} | حدود {e.seconds} ثانیه صبر")
                 await asyncio.sleep(e.seconds)
             except Exception as ex:
                 print("error in", camp["group"], ex)
+                await notify_admins(
+                    f"⚠️ خطا | اکانت: {camp['account']} | گروه: {camp['group']}\n"
+                    f"{type(ex).__name__}: {ex}"
+                )
             await asyncio.sleep(random.randint(cfg["min_gap"], cfg["max_gap"]))
         for _ in range(cfg["interval_minutes"] * 6):
             if not running:
                 break
             await asyncio.sleep(10)
+    await notify_admins("⏹ تبلیغ متوقف شد")
+
+
+def next_account_name():
+    n = 1
+    while os.path.exists(f"sessions/Acc_{n}.session"):
+        n += 1
+    return f"Acc_{n}"
+
+
+def show_name(name):
+    return name.replace("_", " ")
+
+
+def normalize_group(text):
+    text = (text or "").strip()
+    m = re.fullmatch(r"(?:https?://)?t\.me/([A-Za-z0-9_]{5,})/?", text)
+    if m:
+        return "@" + m.group(1)
+    if re.fullmatch(r"@[A-Za-z0-9_]{5,}", text):
+        return text
+    return None
 
 
 async def drop_pending(user_id):
@@ -262,7 +301,7 @@ def list_view():
         return "هیچ تبلیغی ثبت نشده است.", main_menu()
     lines, rows = [], []
     for i, c in enumerate(cfg["campaigns"]):
-        lines.append(f"{i + 1}. {c['group']} | اکانت: {c['account']}")
+        lines.append(f"{i + 1}. {c['group']} | اکانت: {show_name(c['account'])}")
         rows.append([btn("delete", f"حذف {i + 1}", f"del:{i}")])
     rows.append([btn("menu", "منوی اصلی", "menu")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
@@ -293,10 +332,13 @@ async def cb_delete(cb: CallbackQuery):
 @dp.callback_query(F.data == "acc_add")
 async def cb_acc_add(cb: CallbackQuery, state: FSMContext):
     await drop_pending(cb.from_user.id)
-    await state.set_state(AddAccount.name)
+    name = next_account_name()
+    await state.update_data(name=name)
+    await state.set_state(AddAccount.phone)
     await cb.answer()
     await cb.message.answer(
-        "یک نام کوتاه برای این اکانت بفرستید، مثلاً acc1 (فقط حروف انگلیسی، عدد و _):",
+        f"این اکانت «{show_name(name)}» ثبت می‌شود.\n"
+        "شماره تلفن را با کد کشور بفرستید، مثلاً +989121234567:",
         reply_markup=cancel_kb(),
     )
 
@@ -355,7 +397,7 @@ async def finish_login(m: Message, state: FSMContext):
     await p["client"].disconnect()
     await state.clear()
     who = f"@{me.username}" if me.username else me.first_name
-    await m.answer(f"✅ اکانت {p['name']} ({who}) با موفقیت وارد شد", reply_markup=main_menu())
+    await m.answer(f"✅ اکانت {show_name(p['name'])} ({who}) با موفقیت وارد شد", reply_markup=main_menu())
 
 
 @dp.message(AddAccount.code)
@@ -428,7 +470,7 @@ async def cb_add(cb: CallbackQuery):
     names = sorted(f[:-8] for f in os.listdir("sessions") if f.endswith(".session"))
     if not names:
         return await cb.answer("اول یک اکانت اضافه کنید (افزودن اکانت)", show_alert=True)
-    rows = [[InlineKeyboardButton(text=f"👤 {n}", callback_data=f"acc:{n}", style="primary")] for n in names]
+    rows = [[InlineKeyboardButton(text=f"👤 {show_name(n)}", callback_data=f"acc:{n}", style="primary")] for n in names]
     rows.append([btn("cancel", "انصراف", "cancel")])
     await cb.answer()
     await cb.message.answer("اکانت این تبلیغ را انتخاب کنید:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
@@ -444,9 +486,13 @@ async def cb_pick_account(cb: CallbackQuery, state: FSMContext):
 
 @dp.message(AddCampaign.group)
 async def add_group(m: Message, state: FSMContext):
-    group = (m.text or "").strip()
+    group = normalize_group(m.text)
     if not group:
-        return await m.answer("آیدی گروه را به صورت متن بفرستید:", reply_markup=cancel_kb())
+        return await m.answer(
+            "آیدی یا لینک عمومی گروه را بفرستید، مثلاً @mygroup یا https://t.me/mygroup\n"
+            "(لینک‌های دعوت خصوصی با +، پشتیبانی نمی‌شوند)",
+            reply_markup=cancel_kb(),
+        )
     await state.update_data(group=group)
     await state.set_state(AddCampaign.banner)
     await m.answer("بنر تبلیغ را به صورت عکس بفرستید، یا بدون بنر ادامه دهید:", reply_markup=banner_kb())
@@ -490,6 +536,52 @@ async def add_caption(m: Message, state: FSMContext):
     save_cfg(cfg)
     await state.clear()
     await m.answer(f"✅ تبلیغ برای {data['group']} اضافه شد", reply_markup=main_menu())
+
+
+# ---- بررسی عضویت (فقط خواندنی) ----
+
+async def check_membership():
+    lines = []
+    for camp in cfg["campaigns"]:
+        try:
+            client = await get_client(camp["account"])
+            me = await client.get_me()
+            await client.get_permissions(camp["group"], me)
+            lines.append(f"✅ {camp['account']} در {camp['group']} عضو است")
+        except UserNotParticipantError:
+            lines.append(f"❌ {camp['account']} در {camp['group']} عضو نیست")
+        except Exception as ex:
+            lines.append(f"⚠️ {camp['account']} | {camp['group']}: {type(ex).__name__}")
+    return lines
+
+
+@dp.callback_query(F.data == "check")
+async def cb_check(cb: CallbackQuery):
+    if not cfg["campaigns"]:
+        return await cb.answer("هنوز تبلیغی ثبت نشده", show_alert=True)
+    await cb.answer()
+    await cb.message.answer("🔎 در حال بررسی عضویت...")
+    lines = await check_membership()
+    missing = [l for l in lines if l.startswith("❌")]
+    summary = f"نتیجه: {len(lines) - len(missing)} مورد عضو، {len(missing)} مورد نیست"
+    await cb.message.answer("\n".join(lines) + "\n\n" + summary, reply_markup=main_menu())
+
+
+# ---- بک‌آپ ----
+
+@dp.message(Command("backup"))
+async def cmd_backup(m: Message):
+    path = f"backup_{time.strftime('%Y%m%d_%H%M%S')}.zip"
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(CONFIG_FILE)
+        for root, _, files in os.walk("banners"):
+            for f in files:
+                if f != ".gitkeep":
+                    z.write(os.path.join(root, f))
+    try:
+        await m.answer_document(FSInputFile(path), caption="📦 بک‌آپ تنظیمات و بنرها (بدون سشن)")
+    finally:
+        os.remove(path)
 
 
 # ---- پیام‌های نامرتبط ----
